@@ -8,7 +8,7 @@ pub trait WritevExt {
     fn readv(&self, bufs: [&mut [u8]; 2]) -> io::Result<usize>;
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "espidf")))]
 mod imp {
     use libc;
     use std::os::unix::io::AsRawFd;
@@ -56,6 +56,28 @@ mod imp {
                     Ok(r as usize)
                 }
             }
+        }
+    }
+}
+
+// libc declares no readv or writev for ESP-IDF (libc 0.2.191, src/unix/newlib/espidf).
+#[cfg(target_os = "espidf")]
+mod imp {
+    use super::*;
+
+    impl WritevExt for UdpSocket {
+        fn writev(&self, bufs: [&[u8]; 2]) -> io::Result<usize> {
+            self.send(&bufs.concat())
+        }
+
+        fn readv(&self, bufs: [&mut [u8]; 2]) -> io::Result<usize> {
+            let [first, second] = bufs;
+            let mut datagram = vec![0; first.len() + second.len()];
+            let len = self.recv(&mut datagram)?;
+            let split = len.min(first.len());
+            first[..split].copy_from_slice(&datagram[..split]);
+            second[..len - split].copy_from_slice(&datagram[split..len]);
+            Ok(len)
         }
     }
 }
