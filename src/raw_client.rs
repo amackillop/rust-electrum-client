@@ -10,9 +10,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::mem::drop;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, TryLockError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[allow(unused_imports)]
 use log::{debug, error, info, trace, warn};
@@ -36,6 +36,7 @@ use crate::stream::ClonableStream;
 use crate::api::ElectrumApi;
 use crate::batch::Batch;
 use crate::config::AuthProvider;
+use crate::deadline::{self, Deadlined};
 use crate::types::*;
 
 /// Client name sent to the server during protocol version negotiation.
@@ -153,7 +154,7 @@ where
     S: Read + Write,
 {
     stream: Mutex<ClonableStream<S>>,
-    buf_reader: Mutex<BufReader<ClonableStream<S>>>,
+    buf_reader: Mutex<LineReader<ClonableStream<S>>>,
 
     last_id: AtomicUsize,
     waiting_map: Mutex<HashMap<usize, Sender<ChannelMessage>>>,
@@ -199,7 +200,10 @@ where
         let stream: ClonableStream<_> = stream.into();
 
         Self {
-            buf_reader: Mutex::new(BufReader::new(stream.clone())),
+            buf_reader: Mutex::new(LineReader {
+                stream: BufReader::new(stream.clone()),
+                line: Vec::new(),
+            }),
             stream: Mutex::new(stream),
 
             last_id: AtomicUsize::new(0),
@@ -605,44 +609,77 @@ enum ChannelMessage {
     Error(ReadError),
 }
 
-/// Why the reader stopped, shared with every waiting request.
+/// Why the reader stopped.
 #[derive(Clone, Debug)]
 enum ReadError {
+    Deadline,
     Io(Arc<std::io::Error>),
     LineTooLong(usize),
+}
+
+impl From<std::io::Error> for ReadError {
+    fn from(error: std::io::Error) -> Self {
+        if deadline::is_passed(&error) {
+            ReadError::Deadline
+        } else {
+            ReadError::Io(Arc::new(error))
+        }
+    }
 }
 
 impl From<ReadError> for Error {
     fn from(error: ReadError) -> Self {
         match error {
+            ReadError::Deadline => Error::IOError(deadline::passed()),
             ReadError::Io(error) => Error::SharedIOError(error),
             ReadError::LineTooLong(limit) => Error::LineTooLong { limit },
         }
     }
 }
 
-/// Reads one line, newline included, into `line`, failing on end of stream before any byte, on
-/// invalid UTF-8, and once it reaches [`MAX_LINE_BYTES`] without a newline.
-fn read_line(reader: impl BufRead, line: &mut Vec<u8>) -> Result<&str, ReadError> {
-    let io = |error| ReadError::Io(Arc::new(error));
-    line.clear();
-    match reader
-        .take(MAX_LINE_BYTES as u64)
-        .read_until(b'\n', line)
-        .map_err(io)?
-    {
-        0 => {
-            trace!("Reached UnexpectedEof");
-            Err(io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "unexpected EOF",
-            )))
+/// The server's stream and the line read from it so far, which a reader that stops partway
+/// leaves for the next.
+struct LineReader<R> {
+    stream: BufReader<R>,
+    line: Vec<u8>,
+}
+
+impl<R: Read> LineReader<R> {
+    /// Reads the rest of a line, newline included, failing once `deadline` has passed and the
+    /// buffer is empty, on an I/O error, on end of stream before a newline, on invalid UTF-8, and
+    /// once the line reaches [`MAX_LINE_BYTES`] without a newline, which frees what it read. Any
+    /// other failure keeps the part read so far for the next call, and a call after a whole line
+    /// frees that line.
+    fn read_line(&mut self, deadline: Option<Instant>) -> Result<&str, ReadError> {
+        if self.line.last() == Some(&b'\n') {
+            self.line = Vec::new();
         }
-        MAX_LINE_BYTES if line.last() != Some(&b'\n') => {
-            Err(ReadError::LineTooLong(MAX_LINE_BYTES))
+        let room = MAX_LINE_BYTES - self.line.len();
+        Deadlined {
+            inner: &mut self.stream,
+            deadline,
         }
-        _ => std::str::from_utf8(line)
-            .map_err(|error| io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))),
+        .take(room as u64)
+        .read_until(b'\n', &mut self.line)?;
+        match self.line.last() {
+            Some(b'\n') => std::str::from_utf8(&self.line).map_err(|error| {
+                ReadError::Io(Arc::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    error,
+                )))
+            }),
+            _ if self.line.len() == MAX_LINE_BYTES => {
+                self.line = Vec::new();
+                Err(ReadError::LineTooLong(MAX_LINE_BYTES))
+            }
+            _ => {
+                trace!("Reached UnexpectedEof");
+                Err(ReadError::Io(Arc::new(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF",
+                ))))
+            }
+        }
     }
 }
 
@@ -718,7 +755,7 @@ impl<S: Read + Write> RawClient<S> {
     }
 
     fn _reader_thread(&self, until_message: Option<usize>) -> Result<serde_json::Value, Error> {
-        let mut line = Vec::new();
+        let deadline = deadline::current();
         let resp = match self.buf_reader.try_lock() {
             Ok(mut reader) => {
                 trace!(
@@ -739,8 +776,21 @@ impl<S: Read + Write> RawClient<S> {
 
                 // Loop over every message
                 loop {
-                    let raw_resp = match read_line(&mut *reader, &mut line) {
+                    let raw_resp = match reader.read_line(deadline) {
                         Ok(raw_resp) => raw_resp,
+                        Err(ReadError::Deadline) => {
+                            // A waiter woken while this still holds the reader finds it taken
+                            // and goes back to waiting with no one reading.
+                            drop(reader);
+                            let mut map = self.waiting_map.lock()?;
+                            if let Some(until_message) = until_message {
+                                map.remove(&until_message);
+                            }
+                            for sender in map.values() {
+                                let _ = sender.send(ChannelMessage::WakeUp);
+                            }
+                            return Err(ReadError::Deadline.into());
+                        }
                         Err(error) => {
                             for (_, s) in self.waiting_map.lock().unwrap().drain() {
                                 s.send(ChannelMessage::Error(error.clone()))?;
@@ -766,6 +816,7 @@ impl<S: Read + Write> RawClient<S> {
                                 resp_id
                             );
 
+                            drop(reader);
                             // Remove ourselves from the "waiting map"
                             let mut map = self.waiting_map.lock()?;
                             map.remove(&resp_id);
@@ -875,7 +926,16 @@ impl<S: Read + Write> RawClient<S> {
             match self._reader_thread(Some(req_id)) {
                 Ok(response) => break Ok(response),
                 Err(Error::CouldntLockReader) => {
-                    match receiver.recv()? {
+                    let message = match deadline::current() {
+                        None => receiver.recv()?,
+                        Some(deadline) => receiver
+                            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                            .map_err(|error| match error {
+                                RecvTimeoutError::Timeout => ReadError::Deadline.into(),
+                                RecvTimeoutError::Disconnected => Error::Mpsc,
+                            })?,
+                    };
+                    match message {
                         // Received our response, returning it
                         ChannelMessage::Response(received) => break Ok(received),
                         ChannelMessage::WakeUp => {
@@ -1485,7 +1545,9 @@ mod test {
 
     use crate::utils;
 
-    use super::{ChannelMessage, ElectrumSslStream, RawClient, ReadError, MAX_LINE_BYTES};
+    use super::{
+        ChannelMessage, ElectrumSslStream, LineReader, RawClient, ReadError, MAX_LINE_BYTES,
+    };
     use crate::api::ElectrumApi;
     use crate::config::AuthProvider;
     use crate::fake_server::{version_response, FakeServer};
@@ -1593,6 +1655,36 @@ mod test {
         let client = RawClient::new(server.addr, Some(Duration::from_secs(5)), None).unwrap();
 
         assert_eq!(client.protocol_version().unwrap(), "1.4");
+    }
+
+    #[test]
+    fn line_past_max_line_bytes_is_dropped_and_reading_goes_on() {
+        let stream = [vec![b'a'; MAX_LINE_BYTES], b"a\n{}\n".to_vec()].concat();
+        let mut reader = LineReader {
+            stream: io::BufReader::new(Cursor::new(stream)),
+            line: Vec::new(),
+        };
+
+        assert!(matches!(
+            reader.read_line(None),
+            Err(ReadError::LineTooLong(MAX_LINE_BYTES))
+        ));
+        assert_eq!(reader.read_line(None).unwrap(), "a\n");
+        assert_eq!(reader.read_line(None).unwrap(), "{}\n");
+    }
+
+    #[test]
+    fn line_is_freed_once_the_next_is_read() {
+        let stream = [vec![b' '; 1 << 20], b"\n{}\n".to_vec()].concat();
+        let mut reader = LineReader {
+            stream: io::BufReader::new(Cursor::new(stream)),
+            line: Vec::new(),
+        };
+
+        reader.read_line(None).unwrap();
+        reader.read_line(None).unwrap();
+
+        assert!(reader.line.capacity() < 1 << 20);
     }
 
     #[test]

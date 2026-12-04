@@ -2,7 +2,11 @@
 
 //! Electrum Client
 
-use std::{borrow::Borrow, sync::RwLock};
+use std::{
+    borrow::Borrow,
+    sync::RwLock,
+    time::{Duration, Instant},
+};
 
 use log::{info, warn};
 
@@ -11,6 +15,7 @@ use bitcoin::{Script, Txid};
 use crate::api::ElectrumApi;
 use crate::batch::Batch;
 use crate::config::Config;
+use crate::deadline;
 use crate::raw_client::*;
 use crate::types::*;
 use std::convert::TryFrom;
@@ -42,9 +47,15 @@ pub struct Client {
 macro_rules! impl_inner_call {
     ( $self:expr, $name:ident $(, $args:expr)* ) => {
     {
+        let deadline = $self.config.call_timeout().and_then(|timeout| Instant::now().checked_add(timeout));
+        let _deadline = deadline::enter(deadline);
         let mut errors = vec![];
         loop {
             let read_client = $self.client_type.read().unwrap();
+            if !errors.is_empty() && ends_past(deadline, Duration::ZERO) {
+                warn!("call '{}' reached its deadline after {} attempts", stringify!($name), errors.len());
+                return Err(Error::AllAttemptsErrored(errors));
+            }
             let res = match &*read_client {
                 ClientType::TCP(inner) => inner.$name( $($args, )* ),
                 #[cfg(any(feature = "openssl", feature = "rustls", feature = "rustls-ring"))]
@@ -75,7 +86,12 @@ macro_rules! impl_inner_call {
                     // previous loop when trying to read()
                     if let Ok(mut write_client) = $self.client_type.try_write() {
                         loop {
-                            std::thread::sleep(std::time::Duration::from_secs((1 << errors.len()).min(30) as u64));
+                            let backoff = Duration::from_secs((1 << errors.len()).min(30) as u64);
+                            if ends_past(deadline, backoff) {
+                                warn!("call '{}' would pass its deadline in backoff after {} attempts", stringify!($name), errors.len());
+                                return Err(Error::AllAttemptsErrored(errors));
+                            }
+                            std::thread::sleep(backoff);
                             match ClientType::from_config(&$self.url, &$self.config) {
                                 Ok(new_client) => {
                                     info!("Succesfully created new client");
@@ -101,6 +117,15 @@ macro_rules! impl_inner_call {
             }
         }}
     }
+}
+
+/// Whether `wait` from now would end at or past `deadline`.
+fn ends_past(deadline: Option<Instant>, wait: Duration) -> bool {
+    deadline.is_some_and(|deadline| {
+        Instant::now()
+            .checked_add(wait)
+            .map_or(true, |end| end >= deadline)
+    })
 }
 
 fn retries_exhausted(failed_attempts: usize, configured_retries: u8) -> bool {
@@ -439,6 +464,81 @@ impl ElectrumApi for Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake_server::{answering_2_late, notifying, silent, FakeServer};
+    use std::{sync::Arc, thread};
+
+    const TIMEOUT: Duration = Duration::from_secs(1);
+
+    fn client(server: &FakeServer, retry: u8, call_timeout: Option<Duration>) -> Client {
+        let config = Config::builder()
+            .timeout(Some(TIMEOUT))
+            .retry(retry)
+            .call_timeout(call_timeout)
+            .build();
+        Client::from_config(&format!("tcp://{}", server.addr), config).unwrap()
+    }
+
+    #[test]
+    fn silent_server_fails_the_call_by_its_deadline_with_retries_left() {
+        let server = FakeServer::start(silent);
+        let call_timeout = Duration::from_millis(3900);
+        let client = client(&server, 3, Some(call_timeout));
+
+        let start = Instant::now();
+        let result = client.ping();
+
+        assert!(start.elapsed() < call_timeout + TIMEOUT);
+        assert!(matches!(result, Err(Error::AllAttemptsErrored(errors)) if errors.len() == 2));
+        assert_eq!(server.connections(), 2);
+    }
+
+    #[test]
+    fn notifications_do_not_hold_the_call_past_its_deadline() {
+        let server = FakeServer::start(notifying);
+        let call_timeout = Duration::from_secs(2);
+        let client = client(&server, 3, Some(call_timeout));
+
+        let start = Instant::now();
+        let result = client.ping();
+
+        assert!(start.elapsed() < call_timeout + TIMEOUT);
+        assert!(matches!(
+            result,
+            Err(Error::AllAttemptsErrored(errors)) if matches!(
+                &errors[..],
+                [Error::IOError(error)] if error.kind() == std::io::ErrorKind::TimedOut
+            )
+        ));
+    }
+
+    #[test]
+    fn reader_past_its_deadline_hands_off_to_a_call_with_time_left() {
+        let server = FakeServer::start(answering_2_late);
+        let client = Arc::new(client(&server, 0, Some(Duration::from_secs(2))));
+
+        let first = {
+            let client = Arc::clone(&client);
+            thread::spawn(move || client.ping())
+        };
+        thread::sleep(Duration::from_secs(1));
+        let second = client.ping();
+
+        assert!(first.join().unwrap().is_err());
+        assert!(second.is_ok());
+    }
+
+    #[test]
+    fn silent_server_without_call_timeout_retries_as_before() {
+        let server = FakeServer::start(silent);
+        let client = client(&server, 1, None);
+
+        let start = Instant::now();
+        let result = client.ping();
+
+        assert!(start.elapsed() >= TIMEOUT + Duration::from_secs(2) + TIMEOUT);
+        assert!(matches!(result, Err(Error::AllAttemptsErrored(_))));
+        assert_eq!(server.connections(), 2);
+    }
 
     #[test]
     fn more_failed_attempts_than_retries_means_exhausted() {

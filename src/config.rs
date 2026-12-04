@@ -20,6 +20,8 @@ pub struct Config {
     timeout: Option<Duration>,
     /// number of retry if any error, default 1
     retry: u8,
+    /// time a call may take across all its attempts, default None (bounded only by `retry`)
+    call_timeout: Option<Duration>,
     /// when ssl, validate the domain, default true
     validate_domain: bool,
     /// Optional authorization provider for dynamic token injection
@@ -33,6 +35,7 @@ impl std::fmt::Debug for Config {
             .field("socks5", &self.socks5)
             .field("timeout", &self.timeout)
             .field("retry", &self.retry)
+            .field("call_timeout", &self.call_timeout)
             .field("validate_domain", &self.validate_domain)
             .field(
                 "authorization_provider",
@@ -87,6 +90,18 @@ impl ConfigBuilder {
     /// Sets the retry attempts number
     pub fn retry(mut self, retry: u8) -> Self {
         self.config.retry = retry;
+        self
+    }
+
+    /// Sets the time a call may take across all its attempts.
+    ///
+    /// No retry starts once it has passed, nor a backoff sleep that would end past it, and every
+    /// read checks it, so a server that keeps sending other lines cannot hold the call. An
+    /// operation already blocked on the socket is bounded only by [`timeout`](Self::timeout), so
+    /// set that too, and a call queued behind another call's reconnect waits for that reconnect.
+    /// The call then fails with [`Error::AllAttemptsErrored`](crate::Error::AllAttemptsErrored).
+    pub fn call_timeout(mut self, call_timeout: Option<Duration>) -> Self {
+        self.config.call_timeout = call_timeout;
         self
     }
 
@@ -154,6 +169,13 @@ impl Config {
         self.timeout
     }
 
+    /// Get the configuration for `call_timeout`
+    ///
+    /// Set this with [`ConfigBuilder::call_timeout`]
+    pub fn call_timeout(&self) -> Option<Duration> {
+        self.call_timeout
+    }
+
     /// Get the configuration for `validate_domain`
     ///
     /// Set this with [`ConfigBuilder::validate_domain`]
@@ -180,6 +202,7 @@ impl Default for Config {
             socks5: None,
             timeout: None,
             retry: 1,
+            call_timeout: None,
             validate_domain: true,
             authorization_provider: None,
         }

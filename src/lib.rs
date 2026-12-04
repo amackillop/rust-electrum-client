@@ -51,6 +51,7 @@ mod batch;
 pub mod client;
 
 mod config;
+mod deadline;
 
 #[cfg(test)]
 mod fake_server;
