@@ -47,6 +47,13 @@ pub const PROTOCOL_VERSION_MIN: &str = "1.4";
 /// Maximum protocol version supported by this client.
 pub const PROTOCOL_VERSION_MAX: &str = "1.6";
 
+/// The longest line, newline included, that the client reads from a server.
+///
+/// The largest response a typed method asks for is `blockchain.transaction.get` for a transaction
+/// at the consensus limit of 4 MB, which is 8 MB as hex; 2^23 bytes leaves 388,608 of them for
+/// the padding to bucketed lengths that the protocol asks of servers.
+pub const MAX_LINE_BYTES: usize = 1 << 23;
+
 /// Checks if a protocol version string is at least the specified major.minor version.
 fn is_protocol_version_at_least(version: &str, major: u32, minor: u32) -> bool {
     let mut parts = version.split('.');
@@ -595,7 +602,48 @@ impl RawClient<ElectrumProxyStream> {
 enum ChannelMessage {
     Response(serde_json::Value),
     WakeUp,
-    Error(Arc<std::io::Error>),
+    Error(ReadError),
+}
+
+/// Why the reader stopped, shared with every waiting request.
+#[derive(Clone, Debug)]
+enum ReadError {
+    Io(Arc<std::io::Error>),
+    LineTooLong(usize),
+}
+
+impl From<ReadError> for Error {
+    fn from(error: ReadError) -> Self {
+        match error {
+            ReadError::Io(error) => Error::SharedIOError(error),
+            ReadError::LineTooLong(limit) => Error::LineTooLong { limit },
+        }
+    }
+}
+
+/// Reads one line, newline included, into `line`, failing on end of stream before any byte, on
+/// invalid UTF-8, and once it reaches [`MAX_LINE_BYTES`] without a newline.
+fn read_line(reader: impl BufRead, line: &mut Vec<u8>) -> Result<&str, ReadError> {
+    let io = |error| ReadError::Io(Arc::new(error));
+    line.clear();
+    match reader
+        .take(MAX_LINE_BYTES as u64)
+        .read_until(b'\n', line)
+        .map_err(io)?
+    {
+        0 => {
+            trace!("Reached UnexpectedEof");
+            Err(io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected EOF",
+            )))
+        }
+        MAX_LINE_BYTES if line.last() != Some(&b'\n') => {
+            Err(ReadError::LineTooLong(MAX_LINE_BYTES))
+        }
+        _ => std::str::from_utf8(line)
+            .map_err(|error| io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))),
+    }
 }
 
 impl<S: Read + Write> RawClient<S> {
@@ -670,7 +718,7 @@ impl<S: Read + Write> RawClient<S> {
     }
 
     fn _reader_thread(&self, until_message: Option<usize>) -> Result<serde_json::Value, Error> {
-        let mut raw_resp = String::new();
+        let mut line = Vec::new();
         let resp = match self.buf_reader.try_lock() {
             Ok(mut reader) => {
                 trace!(
@@ -691,29 +739,18 @@ impl<S: Read + Write> RawClient<S> {
 
                 // Loop over every message
                 loop {
-                    raw_resp.clear();
-
-                    let read_result = reader.read_line(&mut raw_resp).and_then(|bytes_read| {
-                        if bytes_read == 0 {
-                            trace!("Reached UnexpectedEof");
-                            Err(std::io::Error::new(
-                                std::io::ErrorKind::UnexpectedEof,
-                                "unexpected EOF",
-                            ))
-                        } else {
-                            Ok(())
+                    let raw_resp = match read_line(&mut *reader, &mut line) {
+                        Ok(raw_resp) => raw_resp,
+                        Err(error) => {
+                            for (_, s) in self.waiting_map.lock().unwrap().drain() {
+                                s.send(ChannelMessage::Error(error.clone()))?;
+                            }
+                            return Err(error.into());
                         }
-                    });
-                    if let Err(e) = read_result {
-                        let error = Arc::new(e);
-                        for (_, s) in self.waiting_map.lock().unwrap().drain() {
-                            s.send(ChannelMessage::Error(error.clone()))?;
-                        }
-                        return Err(Error::SharedIOError(error));
-                    }
+                    };
                     trace!("<== {}", raw_resp);
 
-                    let resp: serde_json::Value = serde_json::from_str(&raw_resp)?;
+                    let resp: serde_json::Value = serde_json::from_str(raw_resp)?;
 
                     // Normally there is and id, but it's missing for spontaneous notifications
                     // from the server
@@ -851,7 +888,7 @@ impl<S: Read + Write> RawClient<S> {
                         ChannelMessage::Error(e) => {
                             warn!("Received ChannelMessage::Error");
 
-                            break Err(Error::SharedIOError(e));
+                            break Err(e.into());
                         }
                     }
                 }
@@ -1448,9 +1485,10 @@ mod test {
 
     use crate::utils;
 
-    use super::{ChannelMessage, ElectrumSslStream, RawClient};
+    use super::{ChannelMessage, ElectrumSslStream, RawClient, ReadError, MAX_LINE_BYTES};
     use crate::api::ElectrumApi;
     use crate::config::AuthProvider;
+    use crate::fake_server::{version_response, FakeServer};
     use crate::Error;
 
     // it's the default live testing electrum server, if you'd like to use a custom one set it up through
@@ -1540,10 +1578,40 @@ mod test {
         for message in [first_message, second_message] {
             assert!(matches!(
                 message,
-                ChannelMessage::Error(error)
+                ChannelMessage::Error(ReadError::Io(error))
                     if error.kind() == io::ErrorKind::UnexpectedEof
             ));
         }
+    }
+
+    #[test]
+    fn line_of_max_line_bytes_is_read() {
+        let server = FakeServer::start(|request, stream| {
+            stream.write_all(&version_response(request, MAX_LINE_BYTES))
+        });
+
+        let client = RawClient::new(server.addr, Some(Duration::from_secs(5)), None).unwrap();
+
+        assert_eq!(client.protocol_version().unwrap(), "1.4");
+    }
+
+    #[test]
+    fn endless_line_fails_at_max_line_bytes() {
+        let server = FakeServer::start(|_, stream| {
+            stream.write_all(br#"{"jsonrpc":"2.0","id":0,"result":""#)?;
+            loop {
+                stream.write_all(&[b'a'; 64 * 1024])?;
+            }
+        });
+
+        let error = RawClient::new(server.addr, Some(Duration::from_secs(5)), None).unwrap_err();
+
+        assert!(matches!(
+            error,
+            Error::LineTooLong {
+                limit: MAX_LINE_BYTES
+            }
+        ));
     }
 
     fn get_test_auth_client(

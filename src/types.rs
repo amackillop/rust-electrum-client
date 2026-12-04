@@ -447,6 +447,11 @@ pub enum Error {
     AllAttemptsErrored(Vec<Error>),
     /// There was an io error reading the socket, to be shared between threads
     SharedIOError(Arc<std::io::Error>),
+    /// The server sent a line of `limit` bytes without ending it
+    LineTooLong {
+        /// [`MAX_LINE_BYTES`](crate::raw_client::MAX_LINE_BYTES)
+        limit: usize,
+    },
 
     /// Couldn't take a lock on the reader mutex. This means that there's already another reader
     /// thread running
@@ -484,6 +489,7 @@ impl Display for Error {
             Error::CouldNotCreateConnection(e) => Display::fmt(e, f),
 
             Error::Message(e) => f.write_str(e),
+            Error::LineTooLong { limit } => write!(f, "Server sent a line that did not end within {} bytes", limit),
             Error::InvalidDNSNameError(domain) => write!(f, "Invalid domain name {} not matching SSL certificate", domain),
             Error::AllAttemptsErrored(errors) => {
                 f.write_str("Made one or multiple attempts, all errored:\n")?;

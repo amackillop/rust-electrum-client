@@ -52,6 +52,9 @@ pub mod client;
 
 mod config;
 
+#[cfg(test)]
+mod fake_server;
+
 pub mod raw_client;
 mod stream;
 mod types;
